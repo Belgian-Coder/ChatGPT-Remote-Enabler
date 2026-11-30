@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.1.2
+
+- The fixed copy is rebuilt within seconds after Windows installs a ChatGPT update, instead of within the hour.
+- Building the fixed copy takes about 2 seconds: the file patched last time is checked first.
+
 ## v2.1.1
 
 - Building the fixed copy takes about 3 seconds instead of about 25, so a first start after a ChatGPT update is quick.

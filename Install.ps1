@@ -94,7 +94,7 @@ if ($redirected) { Write-Host "Redirected $redirected existing ChatGPT shortcut(
 # 5. Background updater.
 try {
     Register-UpdateTask
-    Write-Host 'Background updater: scheduled task, at sign-in and every hour.'
+    Write-Host 'Background updater: scheduled task, at sign-in, every hour and right after ChatGPT updates.'
 } catch {
     Write-Warning "Scheduled task not allowed here ($($_.Exception.Message)). Updates run when you start ChatGPT instead."
 }

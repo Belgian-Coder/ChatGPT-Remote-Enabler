@@ -96,7 +96,9 @@ function Add-ProxyAgentToScript([string]$Text) {
     $null
 }
 
-function Invoke-AsarPatch([string]$Source, [string]$Destination) {
+# Hint: name of the file patched last time. It is tried first; all files are searched only when
+# it no longer contains the code.
+function Invoke-AsarPatch([string]$Source, [string]$Destination, [string]$Hint) {
     $asarIn = [IO.File]::OpenRead($Source)
     try {
         $reader = New-Object IO.BinaryReader($asarIn)
@@ -114,7 +116,14 @@ function Invoke-AsarPatch([string]$Source, [string]$Destination) {
         $nextOffset = [long]$dataLength
         $sites = 0
         $anchors = @(Get-PatchRules | ForEach-Object { [string]$_.anchor })
-        foreach ($entry in [regex]::Matches($header, $entryPattern)) {
+        $names = New-Object System.Collections.Generic.List[string]
+        $allEntries = [regex]::Matches($header, $entryPattern)
+        $passes = @()
+        if ($Hint) { $passes += , @($allEntries | Where-Object { $_.Value.StartsWith('"' + $Hint + '":') }) }
+        $passes += , $allEntries
+        foreach ($pass in $passes) {
+        if ($sites -gt 0) { break }
+        foreach ($entry in $pass) {
             $size = [long]$entry.Groups[1].Value
             if ($size -lt 64) { continue }
             $asarIn.Position = $dataStart + [long]$entry.Groups[2].Value
@@ -135,6 +144,8 @@ function Invoke-AsarPatch([string]$Source, [string]$Destination) {
             $appended.Add($newBytes)
             $nextOffset += $newBytes.Length
             $sites += $patched.Sites
+            $names.Add($entry.Value.Substring(1, $entry.Value.IndexOf('":') - 1))
+        }
         }
         if ($sites -eq 0) { throw 'The remote-control WebSocket call was not found in this ChatGPT version. The fix needs an update.' }
 
@@ -162,7 +173,7 @@ function Invoke-AsarPatch([string]$Source, [string]$Destination) {
             $asarIn.CopyTo($output, 4MB)
             foreach ($bytes in $appended) { $output.Write($bytes, 0, $bytes.Length) }
         } finally { $output.Dispose() }
-        [pscustomobject]@{ Files = $appended.Count; Sites = $sites }
+        [pscustomobject]@{ Files = $appended.Count; Sites = $sites; Names = @($names) }
     } finally { $asarIn.Dispose() }
 }
 
@@ -274,7 +285,10 @@ function Update-ProxyRuntime {
         Remove-Runtime $staging
         Copy-Shallow $source $staging @('resources')
         Copy-Shallow (Join-Path $source 'resources') (Join-Path $staging 'resources') @('app.asar')
-        $result = Invoke-AsarPatch (Join-Path $source 'resources\app.asar') (Join-Path $staging 'resources\app.asar')
+        $hintFile = Join-Path $state.Root 'patch-hint.txt'
+        $hint = if (Test-Path $hintFile) { (Get-Content -LiteralPath $hintFile -Raw).Trim() } else { '' }
+        $result = Invoke-AsarPatch (Join-Path $source 'resources\app.asar') (Join-Path $staging 'resources\app.asar') $hint
+        if (@($result.Names).Count -eq 1) { Set-Content -LiteralPath $hintFile -Value $result.Names[0] -Encoding UTF8 }
         $fuseFile = Find-FuseFile $staging
         Disable-AsarIntegrityFuse (Join-Path $staging $fuseFile)
         @{ schema = $script:PatchSchema; version = $state.Package.Version; source = $source; kind = $state.Package.Kind

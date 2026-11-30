@@ -30,7 +30,8 @@ Then quit the normal ChatGPT app (right-click its tray icon, **Quit**) and open
 - Finds your proxy by itself.
 - Adds a **ChatGPT (Proxy)** shortcut and points your other ChatGPT shortcuts
   to it. The Store's own ChatGPT tile can't be changed, so use the new shortcut.
-- Keeps itself and ChatGPT up to date in the background, every hour.
+- Keeps itself and ChatGPT up to date in the background. After a ChatGPT update,
+  the fixed copy is ready within seconds.
 - If the fix ever fails, the normal ChatGPT opens and a message tells you why.
 
 ## Uninstall

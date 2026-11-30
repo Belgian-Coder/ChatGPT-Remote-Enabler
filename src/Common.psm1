@@ -213,7 +213,17 @@ function Register-UpdateTask {
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
         -ExecutionTimeLimit (New-TimeSpan -Hours 2) -MultipleInstances IgnoreNew
     $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-    Register-ScheduledTask -TaskName $script:TaskName -Action $action -Trigger @($logon, $hourly) -Settings $settings `
+    # Also right after Windows installs or updates ChatGPT (event 400: app deployment finished).
+    $triggers = @($logon, $hourly)
+    try {
+        $eventClass = Get-CimClass -Namespace 'ROOT\Microsoft\Windows\TaskScheduler' -ClassName 'MSFT_TaskEventTrigger'
+        $installed = New-CimInstance -CimClass $eventClass -ClientOnly
+        $installed.Enabled = $true
+        $installed.Delay = 'PT15S'
+        $installed.Subscription = '<QueryList><Query Id="0" Path="Microsoft-Windows-AppXDeploymentServer/Operational"><Select Path="Microsoft-Windows-AppXDeploymentServer/Operational">*[System[EventID=400]] and *[EventData[Data[@Name=''PackageDisplayName'']=''ChatGPT'']]</Select></Query></QueryList>'
+        $triggers += $installed
+    } catch { Write-Log "App-install trigger not available: $($_.Exception.Message)" }
+    Register-ScheduledTask -TaskName $script:TaskName -Action $action -Trigger $triggers -Settings $settings `
         -Principal $principal -Description 'Keeps ChatGPT Proxy Fix and its patched ChatGPT copy up to date.' -Force | Out-Null
 }
 

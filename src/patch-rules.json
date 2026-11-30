@@ -1,0 +1,12 @@
+{
+  "comment": "Quick-fix point: when a new ChatGPT version moves the code, change or add a rule here. Devices pick it up within an hour. Each rule: a literal anchor that must appear within 'window' characters before a regex match; the match is replaced by 'replacement' ($1, $2 ... are regex groups). The first rule that matches wins.",
+  "rules": [
+    {
+      "name": "remote-control-websocket-v1",
+      "anchor": "\"x-codex-protocol-version\"",
+      "window": 4000,
+      "pattern": "new ([A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)*)\\(([A-Za-z_$][\\w$]*),\\{headers:([A-Za-z_$][\\w$]*),handshakeTimeout:",
+      "replacement": "new $1($2,{agent:globalThis.__cgptRemoteProxyAgent?.($2),headers:$3,handshakeTimeout:"
+    }
+  ]
+}

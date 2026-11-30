@@ -1,5 +1,16 @@
 # Changelog
 
+## v2.1.0
+
+- Works with the Microsoft Store app, the MSIX from OpenAI's site and a normal folder install.
+- One-line installer (`bootstrap.ps1`) and double-click `Install.cmd`; no Git needed.
+  The tool now lives in `%LOCALAPPDATA%\ChatGPTProxyFix\tool`.
+- Existing ChatGPT shortcuts (including the one the patched app creates) start the launcher.
+- Hourly background updater (scheduled task, no admin): tool updates and quick fixes
+  within an hour, patched copy prebuilt for new ChatGPT versions, daily app update.
+- The patch is data (`src/patch-rules.json`), so a ChatGPT code move is a one-line fix.
+- Proxy is taken from `HTTPS_PROXY`, the install option, or the Windows proxy settings.
+- On a failed patch the launcher fetches the latest quick fix before falling back.
 ## v2.0.0 — 2026-11-30
 
 Rewritten as a single-purpose, low-maintenance tool.

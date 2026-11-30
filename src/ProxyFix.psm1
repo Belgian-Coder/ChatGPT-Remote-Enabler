@@ -4,24 +4,42 @@
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$script:PatchSchema = 1
+$script:PatchSchema = 2
 $script:Latin1 = [Text.Encoding]::GetEncoding(28591)
 $script:FuseSentinel = 'dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX'
 $script:AsarIntegrityFuseIndex = 4
 $script:AgentFile = Join-Path $PSScriptRoot 'proxy-agent.js'
+$script:RulesFile = Join-Path $PSScriptRoot 'patch-rules.json'
 $script:Marker = 'chatgpt-proxy-fix'
 
 function Get-ProxyFixRoot {
     Join-Path $env:LOCALAPPDATA 'ChatGPTProxyFix'
 }
 
+# Finds the installed ChatGPT desktop app: the Microsoft Store or sideloaded MSIX package
+# (OpenAI.Codex), or a normal folder install. Returns the newest one found.
 function Get-ChatGPTPackage {
-    $package = Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue |
-        Sort-Object { [version]$_.Version } -Descending | Select-Object -First 1
-    if (-not $package) { throw 'The ChatGPT desktop app (package OpenAI.Codex) is not installed for this user.' }
-    $app = Join-Path $package.InstallLocation 'app'
-    if (-not (Test-Path (Join-Path $app 'ChatGPT.exe'))) { throw "ChatGPT.exe was not found in $app." }
-    [pscustomobject]@{ Version = [string]$package.Version; AppPath = $app }
+    param([string]$AppPath)
+    $found = New-Object System.Collections.Generic.List[object]
+    foreach ($package in @(Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue)) {
+        $app = Join-Path $package.InstallLocation 'app'
+        if (Test-Path (Join-Path $app 'resources\app.asar')) {
+            $kind = if ([string]$package.SignatureKind -eq 'Store') { 'Store' } else { 'MSIX' }
+            $found.Add([pscustomobject]@{ Version = [string]$package.Version; AppPath = $app; Kind = $kind })
+        }
+    }
+    $folders = @($AppPath, (Join-Path $env:LOCALAPPDATA 'Programs\ChatGPT'), (Join-Path $env:LOCALAPPDATA 'Programs\OpenAI\ChatGPT'),
+        (Join-Path $env:LOCALAPPDATA 'ChatGPT'), (Join-Path $env:ProgramFiles 'ChatGPT'), (Join-Path $env:ProgramFiles 'OpenAI\ChatGPT'))
+    foreach ($folder in $folders | Where-Object { $_ }) {
+        $exe = Join-Path $folder 'ChatGPT.exe'
+        if (-not (Test-Path (Join-Path $folder 'resources\app.asar')) -or -not (Test-Path $exe)) { continue }
+        $version = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
+        if (-not ($version -as [version])) { $version = (Get-Item -LiteralPath $exe).VersionInfo.FileVersion }
+        if (-not ($version -as [version])) { $version = '0.0' }
+        $found.Add([pscustomobject]@{ Version = [string]([version]$version); AppPath = $folder; Kind = 'Folder' })
+    }
+    if ($found.Count -eq 0) { throw 'The ChatGPT desktop app is not installed for this user (no Store/MSIX package OpenAI.Codex and no ChatGPT folder install).' }
+    $found | Sort-Object { [version]$_.Version } -Descending | Select-Object -First 1
 }
 
 function Get-FileSha256Hex([byte[]]$Bytes) {
@@ -43,28 +61,32 @@ function Get-AsarIntegrityJson([byte[]]$Bytes, [int]$BlockSize) {
     } finally { $sha.Dispose() }
 }
 
-# Adds an explicit proxy agent to the remote-control WebSocket constructor.
-# Anchors: the client protocol header literal and the ws options object that follows it.
+function Get-PatchRules {
+    (Get-Content -LiteralPath $script:RulesFile -Raw | ConvertFrom-Json).rules
+}
+
+# Adds an explicit proxy agent to the remote-control WebSocket constructor, using the rules in
+# patch-rules.json: a literal anchor near a regex match, replaced by the rule's replacement.
 function Add-ProxyAgentToScript([string]$Text) {
-    $anchor = '"x-codex-protocol-version"'
-    if ($Text.IndexOf($anchor) -lt 0) { return $null }
-    $pattern = 'new ([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\(([A-Za-z_$][\w$]*),\{headers:([A-Za-z_$][\w$]*),handshakeTimeout:'
-    $builder = New-Object Text.StringBuilder
-    $cursor = 0
-    $count = 0
-    foreach ($match in [regex]::Matches($Text, $pattern)) {
-        $windowStart = [Math]::Max(0, $match.Index - 4000)
-        if ($Text.IndexOf($anchor, $windowStart, $match.Index - $windowStart) -lt 0) { continue }
-        $url = $match.Groups[2].Value
-        [void]$builder.Append($Text, $cursor, $match.Index - $cursor)
-        [void]$builder.Append('new ' + $match.Groups[1].Value + '(' + $url + ',{agent:globalThis.__cgptRemoteProxyAgent?.(' + $url + '),headers:' + $match.Groups[3].Value + ',handshakeTimeout:')
-        $cursor = $match.Index + $match.Length
-        $count++
+    foreach ($rule in Get-PatchRules) {
+        if ($Text.IndexOf($rule.anchor) -lt 0) { continue }
+        $builder = New-Object Text.StringBuilder
+        $cursor = 0
+        $count = 0
+        foreach ($match in [regex]::Matches($Text, $rule.pattern)) {
+            $windowStart = [Math]::Max(0, $match.Index - [int]$rule.window)
+            if ($Text.IndexOf($rule.anchor, $windowStart, $match.Index - $windowStart) -lt 0) { continue }
+            [void]$builder.Append($Text, $cursor, $match.Index - $cursor)
+            [void]$builder.Append($match.Result($rule.replacement))
+            $cursor = $match.Index + $match.Length
+            $count++
+        }
+        if ($count -eq 0) { continue }
+        [void]$builder.Append($Text, $cursor, $Text.Length - $cursor)
+        [void]$builder.Append("`n").Append([IO.File]::ReadAllText($script:AgentFile))
+        return [pscustomobject]@{ Text = $builder.ToString(); Sites = $count; Rule = $rule.name }
     }
-    if ($count -eq 0) { return $null }
-    [void]$builder.Append($Text, $cursor, $Text.Length - $cursor)
-    [void]$builder.Append("`n").Append([IO.File]::ReadAllText($script:AgentFile))
-    [pscustomobject]@{ Text = $builder.ToString(); Sites = $count }
+    $null
 }
 
 function Invoke-AsarPatch([string]$Source, [string]$Destination) {
@@ -177,43 +199,58 @@ function Remove-Runtime([string]$Path) {
     Remove-Item -LiteralPath $Path -Recurse -Force
 }
 
+function Get-PatchHash {
+    Get-FileSha256Hex ([IO.File]::ReadAllBytes($script:AgentFile) + [IO.File]::ReadAllBytes($script:RulesFile))
+}
+
+function Test-RuntimeInUse([string]$Path) {
+    @(Get-Process -Name ChatGPT -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Path\*" }).Count -gt 0
+}
+
 function Get-RuntimeState {
-    $package = Get-ChatGPTPackage
+    param([string]$AppPath)
+    $package = Get-ChatGPTPackage -AppPath $AppPath
     $root = Get-ProxyFixRoot
-    $runtime = Join-Path $root ('runtime-' + $package.Version)
+    $hash = Get-PatchHash
+    # The folder name includes the patch hash, so a quick fix builds next to a running copy.
+    $runtime = Join-Path $root ('runtime-' + $package.Version + '-' + $hash.Substring(0, 8))
     $markerFile = Join-Path $runtime "$($script:Marker).json"
-    $agentHash = Get-FileSha256Hex ([IO.File]::ReadAllBytes($script:AgentFile))
     $current = $false
     if (Test-Path $markerFile) {
         $marker = Get-Content $markerFile -Raw | ConvertFrom-Json
-        $current = ($marker.schema -eq $script:PatchSchema -and $marker.version -eq $package.Version -and $marker.agent -eq $agentHash -and
-            (Test-Path (Join-Path $runtime 'ChatGPT.exe')) -and (Test-Path (Join-Path $package.AppPath 'ChatGPT.exe')))
+        $current = ($marker.schema -eq $script:PatchSchema -and $marker.version -eq $package.Version -and $marker.patch -eq $hash -and
+            $marker.source -eq $package.AppPath -and (Test-Path (Join-Path $runtime 'ChatGPT.exe')) -and (Test-Path (Join-Path $package.AppPath 'ChatGPT.exe')))
     }
-    [pscustomobject]@{ Package = $package; Root = $root; Runtime = $runtime; Current = $current; AgentHash = $agentHash }
+    [pscustomobject]@{ Package = $package; Root = $root; Runtime = $runtime; Current = $current; PatchHash = $hash }
 }
 
+# Builds the patched copy for the installed app version when it is missing or outdated.
+# Safe to run while an older copy is open: that copy stays until it is closed.
 function Update-ProxyRuntime {
-    param([switch]$Force)
-    $state = Get-RuntimeState
-    if ($state.Current -and -not $Force) { return $state }
-    $busy = @(Get-Process -Name ChatGPT -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$($state.Root)\*" })
-    if ($busy.Count -gt 0) { throw 'ChatGPT (Proxy) is running. Quit it from the system tray first.' }
-    $source = $state.Package.AppPath
-    $staging = $state.Runtime + '.staging'
-    Remove-Runtime $staging
-    Copy-Shallow $source $staging @('resources')
-    Copy-Shallow (Join-Path $source 'resources') (Join-Path $staging 'resources') @('app.asar')
-    $result = Invoke-AsarPatch (Join-Path $source 'resources\app.asar') (Join-Path $staging 'resources\app.asar')
-    $fuseFile = Find-FuseFile $staging
-    Disable-AsarIntegrityFuse (Join-Path $staging $fuseFile)
-    @{ schema = $script:PatchSchema; version = $state.Package.Version; agent = $state.AgentHash; sites = $result.Sites; built = (Get-Date).ToString('o') } |
-        ConvertTo-Json | Set-Content -Path (Join-Path $staging "$($script:Marker).json") -Encoding UTF8
-    Remove-Runtime $state.Runtime
-    Rename-Item -LiteralPath $staging -NewName (Split-Path $state.Runtime -Leaf)
-    # Drop runtimes for older app versions.
+    param([switch]$Force, [string]$AppPath)
+    $state = Get-RuntimeState -AppPath $AppPath
+    if (-not ($state.Current -and -not $Force)) {
+        if (Test-RuntimeInUse $state.Runtime) { throw 'ChatGPT (Proxy) is running. Quit it from the system tray first.' }
+        $source = $state.Package.AppPath
+        $staging = $state.Runtime + '.staging'
+        Remove-Runtime $staging
+        Copy-Shallow $source $staging @('resources')
+        Copy-Shallow (Join-Path $source 'resources') (Join-Path $staging 'resources') @('app.asar')
+        $result = Invoke-AsarPatch (Join-Path $source 'resources\app.asar') (Join-Path $staging 'resources\app.asar')
+        $fuseFile = Find-FuseFile $staging
+        Disable-AsarIntegrityFuse (Join-Path $staging $fuseFile)
+        @{ schema = $script:PatchSchema; version = $state.Package.Version; source = $source; kind = $state.Package.Kind
+            patch = $state.PatchHash; sites = $result.Sites; built = (Get-Date).ToString('o') } |
+            ConvertTo-Json | Set-Content -Path (Join-Path $staging "$($script:Marker).json") -Encoding UTF8
+        Remove-Runtime $state.Runtime
+        Rename-Item -LiteralPath $staging -NewName (Split-Path $state.Runtime -Leaf)
+        $state = Get-RuntimeState -AppPath $AppPath
+    }
+    # Drop other copies that are not open.
     Get-ChildItem -LiteralPath $state.Root -Directory -Filter 'runtime-*' |
-        Where-Object { $_.FullName -ne $state.Runtime } | ForEach-Object { try { Remove-Runtime $_.FullName } catch { } }
-    Get-RuntimeState
+        Where-Object { $_.FullName -ne $state.Runtime -and -not (Test-RuntimeInUse $_.FullName) } |
+        ForEach-Object { try { Remove-Runtime $_.FullName } catch { } }
+    $state
 }
 
-Export-ModuleMember -Function Get-ChatGPTPackage, Get-RuntimeState, Update-ProxyRuntime, Invoke-AsarPatch, Add-ProxyAgentToScript, Get-ProxyFixRoot, Remove-Runtime
+Export-ModuleMember -Function Get-ChatGPTPackage, Get-RuntimeState, Update-ProxyRuntime, Invoke-AsarPatch, Add-ProxyAgentToScript, Get-ProxyFixRoot, Remove-Runtime, Test-RuntimeInUse

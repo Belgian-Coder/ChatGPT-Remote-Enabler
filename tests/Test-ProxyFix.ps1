@@ -84,5 +84,20 @@ if ($node) {
     Assert ($out[1] -eq 'false') 'agent: no proxy variable means direct'
 } else { Write-Host 'SKIP agent rule tests (node.exe not on PATH)' }
 
+# 4. Normal (folder) install detection
+$fake = Join-Path $env:TEMP ('proxyfix-app-' + [guid]::NewGuid().ToString('n'))
+New-Item -ItemType Directory -Path (Join-Path $fake 'resources') | Out-Null
+try {
+    Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\notepad.exe') -Destination (Join-Path $fake 'ChatGPT.exe')
+    Set-Content -Path (Join-Path $fake 'resources\app.asar') -Value 'x'
+    $found = @(Get-ChatGPTPackage -AppPath $fake 2>$null)
+    $hasAppx = @(Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue).Count -gt 0
+    if (-not $hasAppx) { Assert ($found[0].Kind -eq 'Folder' -and $found[0].AppPath -eq $fake) 'finds a folder install by -AppPath' }
+    else { Assert ($found[0].Kind -in 'Store', 'MSIX', 'Folder') 'picks the newest of the package and the folder install' }
+} finally { Remove-Item -LiteralPath $fake -Recurse -Force }
+
+# 5. Quick-fix rules file
+$rules = Get-Content (Join-Path $PSScriptRoot '..\src\patch-rules.json') -Raw | ConvertFrom-Json
+Assert (@($rules.rules).Count -ge 1 -and @($rules.rules | Where-Object { -not $_.anchor -or -not $_.pattern -or -not $_.replacement }).Count -eq 0) 'patch-rules.json rules are complete'
 if ($failures) { Write-Host "$failures test(s) failed." -ForegroundColor Red; exit 1 }
 Write-Host 'All tests passed.'

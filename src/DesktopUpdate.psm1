@@ -8,6 +8,8 @@
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
+Import-Module (Join-Path $PSScriptRoot 'Common.psm1')
+
 $script:MsixUrl = 'https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix'
 $script:PackageName = 'OpenAI.Codex'
 $script:Publisher = 'CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B'
@@ -29,20 +31,7 @@ function Read-UpdateState($Paths) {
 }
 
 function New-UpdateHttpClient {
-    Add-Type -AssemblyName System.Net.Http
-    $handler = New-Object Net.Http.HttpClientHandler
-    $proxyText = @($env:HTTPS_PROXY, $env:https_proxy, $env:ALL_PROXY, $env:all_proxy) | Where-Object { $_ } | Select-Object -First 1
-    if ($proxyText) {
-        if ($proxyText -notmatch '://') { $proxyText = 'http://' + $proxyText }
-        $proxy = New-Object Net.WebProxy($proxyText)
-        $proxy.UseDefaultCredentials = $true
-        $handler.Proxy = $proxy
-        $handler.UseProxy = $true
-    }
-    $client = New-Object Net.Http.HttpClient($handler)
-    $client.Timeout = [TimeSpan]::FromMinutes(60)
-    $client.DefaultRequestHeaders.UserAgent.ParseAdd('ChatGPTProxyFix-Updater/2')
-    $client
+    New-HttpClient (Get-Settings) 3600
 }
 
 function Get-InstalledChatGPT {

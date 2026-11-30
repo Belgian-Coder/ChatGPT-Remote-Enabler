@@ -3,149 +3,85 @@
 .SYNOPSIS
   Starts ChatGPT with remote control working behind an HTTP proxy.
 .DESCRIPTION
-  1. Once a day: updates this tool (git fast-forward) and, unless disabled, the ChatGPT app.
-  2. Builds a patched private copy of the installed ChatGPT app when the app version changed.
-  3. Starts that copy. If anything fails, starts the normal ChatGPT app instead.
+  Starts the patched private copy of the installed ChatGPT app (Store, MSIX or folder install).
+  Normal starts use no network: the hourly background updater (Update.ps1) keeps the tool
+  and the copy current. When the patch fails, it fetches a quick fix once and retries; if
+  that fails too, it starts the normal ChatGPT app and says why.
 #>
-param(
-    [switch]$NoUpdate,
-    [switch]$Rebuild,
-    [switch]$BackgroundAppUpdate
-)
+param([switch]$Rebuild)
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
-
-$ToolRoot = $PSScriptRoot
-$DataRoot = Join-Path $env:LOCALAPPDATA 'ChatGPTProxyFix'
-$LogFile = Join-Path $DataRoot 'launcher.log'
-$SettingsFile = Join-Path $DataRoot 'settings.json'
-New-Item -ItemType Directory -Force -Path $DataRoot | Out-Null
-
-function Write-Log([string]$Message) {
-    $line = '{0:yyyy-MM-dd HH:mm:ss} {1}' -f (Get-Date), $Message
-    Add-Content -Path $LogFile -Value $line -Encoding UTF8
-    if ((Get-Item $LogFile).Length -gt 1MB) {
-        Get-Content $LogFile -Tail 500 | Set-Content $LogFile -Encoding UTF8
-    }
-}
+Import-Module (Join-Path $PSScriptRoot 'src\Common.psm1') -Force
+$DataRoot = Get-DataRoot
+Set-Location -LiteralPath $DataRoot
 
 function Show-Message([string]$Text) {
     Add-Type -AssemblyName System.Windows.Forms
     [void][Windows.Forms.MessageBox]::Show($Text, 'ChatGPT Proxy Fix', 'OK', 'Warning')
 }
 
-function Get-Settings {
-    $settings = [pscustomobject]@{ updateTool = $true; updateApp = $true; lastUpdateCheck = '' }
-    if (Test-Path $SettingsFile) {
-        try {
-            $saved = Get-Content $SettingsFile -Raw | ConvertFrom-Json
-            foreach ($name in 'updateTool', 'updateApp', 'lastUpdateCheck') {
-                if ($saved.PSObject.Properties[$name]) { $settings.$name = $saved.$name }
-            }
-        } catch { Write-Log "settings.json unreadable; using defaults." }
-    }
-    $settings
+function Start-Hidden([string]$Script, [string]$Extra = '') {
+    $command = Get-HiddenCommand $Script $Extra
+    Start-Process -FilePath $command.Target -ArgumentList $command.Arguments -WindowStyle Hidden
 }
 
-function Invoke-Git([string[]]$Arguments, [int]$TimeoutSeconds = 60) {
-    $git = Get-Command git.exe -ErrorAction SilentlyContinue
-    if (-not $git) { return $null }
-    $info = New-Object Diagnostics.ProcessStartInfo($git.Source, ((@('-C', "`"$ToolRoot`"") + $Arguments) -join ' '))
-    $info.UseShellExecute = $false; $info.CreateNoWindow = $true
-    $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true
-    $info.EnvironmentVariables['GIT_TERMINAL_PROMPT'] = '0'
-    $process = [Diagnostics.Process]::Start($info)
-    $output = $process.StandardOutput.ReadToEndAsync()
-    [void]$process.StandardError.ReadToEndAsync()
-    if (-not $process.WaitForExit($TimeoutSeconds * 1000)) { $process.Kill(); return $null }
-    if ($process.ExitCode -ne 0) { return $null }
-    $output.Result.Trim()
+function Start-NormalChatGPT($Package) {
+    if ($Package -and $Package.Kind -eq 'Folder') { Start-Process -FilePath (Join-Path $Package.AppPath 'ChatGPT.exe'); return }
+    $appx = Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($appx) { Start-Process "shell:AppsFolder\$($appx.PackageFamilyName)!App" }
 }
 
-# Fast-forwards a clean checkout of the main branch. Returns $true when the code changed.
-function Update-Tool {
-    if (-not (Test-Path (Join-Path $ToolRoot '.git'))) { return $false }
-    if ((Invoke-Git @('rev-parse', '--abbrev-ref', 'HEAD')) -ne 'main') { return $false }
-    $dirty = Invoke-Git @('status', '--porcelain', '--untracked-files=no')
-    if ($null -eq $dirty -or $dirty) { Write-Log 'Tool update skipped: checkout has local changes.'; return $false }
-    $before = Invoke-Git @('rev-parse', 'HEAD')
-    if ($null -eq (Invoke-Git @('fetch', '--quiet', 'origin', 'main') 120)) { Write-Log 'Tool update: fetch failed.'; return $false }
-    if ($null -eq (Invoke-Git @('merge', '--ff-only', '--quiet', 'origin/main'))) { Write-Log 'Tool update: fast-forward not possible.'; return $false }
-    $after = Invoke-Git @('rev-parse', 'HEAD')
-    if ($before -ne $after) { Write-Log "Tool updated $before -> $after."; return $true }
-    $false
-}
-
-function Start-StockChatGPT {
-    $package = Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($package) { Start-Process "shell:AppsFolder\$($package.PackageFamilyName)!App" }
-}
-
-if ($BackgroundAppUpdate) {
-    # Runs hidden while ChatGPT is open; the next start installs what it downloads.
-    try {
-        Import-Module (Join-Path $ToolRoot 'src\DesktopUpdate.psm1') -Force
-        Write-Log (Save-ChatGPTUpdate -StateDirectory $DataRoot)
-    } catch { Write-Log "App update download failed: $($_.Exception.Message)" }
-    return
-}
-
+$package = $null
 try {
     $settings = Get-Settings
-    $privateRunning = @(Get-Process -Name ChatGPT -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$DataRoot\*" })
-    $stockRunning = @(Get-Process -Name ChatGPT -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*\WindowsApps\*' })
-
-    if ($privateRunning.Count -gt 0) {
-        # Already running: hand over to the running instance (it focuses its window).
-        Start-Process -FilePath $privateRunning[0].Path
+    $all = @(Get-Process -Name ChatGPT -ErrorAction SilentlyContinue | Where-Object { $_.Path })
+    $private = @($all | Where-Object { $_.Path -like "$DataRoot\*" })
+    if ($private.Count -gt 0) {
+        # Already open: the running copy brings its window to the front.
+        Start-Process -FilePath $private[0].Path
         return
     }
-    if ($stockRunning.Count -gt 0) {
-        Show-Message "The normal ChatGPT app is running. Quit it from the system tray, then start 'ChatGPT (Proxy)' again."
+    if ($all.Count -gt 0) {
+        Show-Message "The normal ChatGPT app is open. Quit it from the system tray (right-click the icon, Quit), then start ChatGPT again."
         return
     }
 
-    $dueForUpdate = $true
-    if ($settings.lastUpdateCheck) {
-        try { $dueForUpdate = ((Get-Date) - [datetime]$settings.lastUpdateCheck).TotalHours -ge 20 } catch { $dueForUpdate = $true }
-    }
-    $dueForUpdate = $dueForUpdate -and -not $NoUpdate
-    if ($dueForUpdate) {
-        $settings.lastUpdateCheck = (Get-Date).ToString('o')
-        $settings | ConvertTo-Json | Set-Content -Path $SettingsFile -Encoding UTF8
-        if ($settings.updateTool) {
-            try {
-                if (Update-Tool) {
-                    # Run the new launcher code once, without another update round.
-                    & powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File (Join-Path $ToolRoot 'Start-ChatGPT.ps1') -NoUpdate
-                    return
-                }
-            } catch { Write-Log "Tool update failed: $($_.Exception.Message)" }
-        }
-    }
+    Import-Module (Join-Path $PSScriptRoot 'src\ProxyFix.psm1') -Force
     if ($settings.updateApp) {
-        # Installs an app update downloaded during an earlier session (ChatGPT is closed now).
+        # Installs an app update the background updater downloaded earlier (ChatGPT is closed now).
         try {
-            Import-Module (Join-Path $ToolRoot 'src\DesktopUpdate.psm1') -Force
+            Import-Module (Join-Path $PSScriptRoot 'src\DesktopUpdate.psm1') -Force
             $message = Install-ChatGPTUpdate -StateDirectory $DataRoot
             if ($message) { Write-Log $message }
         } catch { Write-Log "App update install failed: $($_.Exception.Message)" }
     }
 
-    Import-Module (Join-Path $ToolRoot 'src\ProxyFix.psm1') -Force
-    $state = Update-ProxyRuntime -Force:$Rebuild
-    Write-Log "Starting patched ChatGPT $($state.Package.Version)."
-    $exe = Join-Path $state.Runtime 'ChatGPT.exe'
-    Start-Process -FilePath $exe -WorkingDirectory $state.Runtime
-
-    if ($dueForUpdate -and $settings.updateApp) {
-        Start-Process -FilePath powershell.exe -WindowStyle Hidden -ArgumentList @(
-            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
-            '-File', "`"$(Join-Path $ToolRoot 'Start-ChatGPT.ps1')`"", '-BackgroundAppUpdate')
+    try {
+        $state = Update-ProxyRuntime -Force:$Rebuild -AppPath $settings.appPath
+    } catch {
+        # A new ChatGPT version may need a quick fix: fetch the latest tool once, then retry with it.
+        Write-Log "Patch failed ($($_.Exception.Message)); checking for a quick fix."
+        $updated = $false
+        try { $updated = Update-Tool -Settings $settings -Force; Save-Settings $settings } catch { Write-Log "Quick-fix check failed: $($_.Exception.Message)" }
+        if (-not $updated) { throw }
+        & (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -NoProfile -ExecutionPolicy Bypass -File (Join-Path (Get-ToolDir) 'Start-ChatGPT.ps1')
+        return
     }
+    $package = $state.Package
+
+    # The patched app finds the proxy in HTTPS_PROXY; fill it in from settings or Windows when it is not set.
+    $proxy = Get-EffectiveProxy $settings
+    if ($proxy -and -not (@($env:HTTPS_PROXY, $env:https_proxy, $env:ALL_PROXY, $env:all_proxy) | Where-Object { $_ })) {
+        $env:HTTPS_PROXY = $proxy
+    }
+    Write-Log "Starting patched ChatGPT $($package.Version) ($($package.Kind)), proxy: $(if ($proxy) { $proxy } else { 'none' })."
+    Start-Process -FilePath (Join-Path $state.Runtime 'ChatGPT.exe') -WorkingDirectory $state.Runtime
+
+    # Background updater as a safety net when the scheduled task is missing or has not run lately.
+    if ((Test-Due $settings.lastToolCheck 6) -or -not (Test-UpdateTask)) { Start-Hidden 'Update.ps1' }
 } catch {
     Write-Log "Patched start failed: $($_.Exception.Message)"
-    Start-StockChatGPT
+    Start-NormalChatGPT $package
     Show-Message ("ChatGPT started without the proxy fix, so remote control may not connect.`n`n" +
-        "Reason: $($_.Exception.Message)`n`nLog: $LogFile")
+        "Reason: $($_.Exception.Message)`n`nLog: $(Join-Path $DataRoot 'launcher.log')")
 }

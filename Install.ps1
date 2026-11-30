@@ -57,7 +57,7 @@ if ($effective) { Write-Host "Proxy: $effective" }
 else { Write-Warning 'No proxy found (HTTPS_PROXY, -Proxy or Windows settings). Without one, remote control connects directly, like the normal app.' }
 
 # 3. Patched copy.
-Write-Host 'Building the patched ChatGPT copy (about 20 seconds)...'
+Write-Host 'Building the patched ChatGPT copy (a few seconds)...'
 $state = Get-RuntimeState -AppPath $settings.appPath
 if ($state.Current -or -not (Test-RuntimeInUse $state.Runtime)) { $state = Update-ProxyRuntime -AppPath $settings.appPath }
 else { Write-Host 'ChatGPT (Proxy) is open; the copy is rebuilt after you close it.' }

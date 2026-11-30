@@ -11,6 +11,8 @@ $script:AsarIntegrityFuseIndex = 4
 $script:AgentFile = Join-Path $PSScriptRoot 'proxy-agent.js'
 $script:RulesFile = Join-Path $PSScriptRoot 'patch-rules.json'
 $script:Marker = 'chatgpt-proxy-fix'
+$script:RulesCache = $null
+$script:RulesStamp = 0
 
 function Get-ProxyFixRoot {
     Join-Path $env:LOCALAPPDATA 'ChatGPTProxyFix'
@@ -62,20 +64,25 @@ function Get-AsarIntegrityJson([byte[]]$Bytes, [int]$BlockSize) {
 }
 
 function Get-PatchRules {
-    (Get-Content -LiteralPath $script:RulesFile -Raw | ConvertFrom-Json).rules
+    $stamp = (Get-Item -LiteralPath $script:RulesFile).LastWriteTimeUtc.Ticks
+    if (-not $script:RulesCache -or $script:RulesStamp -ne $stamp) {
+        $script:RulesCache = @((Get-Content -LiteralPath $script:RulesFile -Raw | ConvertFrom-Json).rules)
+        $script:RulesStamp = $stamp
+    }
+    $script:RulesCache
 }
 
 # Adds an explicit proxy agent to the remote-control WebSocket constructor, using the rules in
 # patch-rules.json: a literal anchor near a regex match, replaced by the rule's replacement.
 function Add-ProxyAgentToScript([string]$Text) {
     foreach ($rule in Get-PatchRules) {
-        if ($Text.IndexOf($rule.anchor) -lt 0) { continue }
+        if ($Text.IndexOf([string]$rule.anchor, [StringComparison]::Ordinal) -lt 0) { continue }
         $builder = New-Object Text.StringBuilder
         $cursor = 0
         $count = 0
         foreach ($match in [regex]::Matches($Text, $rule.pattern)) {
             $windowStart = [Math]::Max(0, $match.Index - [int]$rule.window)
-            if ($Text.IndexOf($rule.anchor, $windowStart, $match.Index - $windowStart) -lt 0) { continue }
+            if ($Text.IndexOf([string]$rule.anchor, $windowStart, $match.Index - $windowStart, [StringComparison]::Ordinal) -lt 0) { continue }
             [void]$builder.Append($Text, $cursor, $match.Index - $cursor)
             [void]$builder.Append($match.Result($rule.replacement))
             $cursor = $match.Index + $match.Length
@@ -106,12 +113,16 @@ function Invoke-AsarPatch([string]$Source, [string]$Destination) {
         $appended = New-Object System.Collections.Generic.List[byte[]]
         $nextOffset = [long]$dataLength
         $sites = 0
+        $anchors = @(Get-PatchRules | ForEach-Object { [string]$_.anchor })
         foreach ($entry in [regex]::Matches($header, $entryPattern)) {
             $size = [long]$entry.Groups[1].Value
             if ($size -lt 64) { continue }
             $asarIn.Position = $dataStart + [long]$entry.Groups[2].Value
             $bytes = $reader.ReadBytes([int]$size)
             $text = $script:Latin1.GetString($bytes)
+            $hasAnchor = $false
+            foreach ($anchor in $anchors) { if ($text.IndexOf($anchor, [StringComparison]::Ordinal) -ge 0) { $hasAnchor = $true; break } }
+            if (-not $hasAnchor) { continue }
             $patched = Add-ProxyAgentToScript $text
             if (-not $patched) { continue }
             $newBytes = $script:Latin1.GetBytes($patched.Text)
@@ -155,23 +166,50 @@ function Invoke-AsarPatch([string]$Source, [string]$Destination) {
     } finally { $asarIn.Dispose() }
 }
 
+# Returns the file offset just after the fuse sentinel, or -1. Reads in chunks (no full-file string).
+function Find-FuseOffset([IO.FileStream]$Stream) {
+    $needle = $script:Latin1.GetBytes($script:FuseSentinel)
+    $chunk = 8MB
+    $buffer = New-Object byte[] ($chunk + $needle.Length)
+    $position = 0L
+    $carry = 0
+    while ($true) {
+        $Stream.Position = $position
+        $read = $Stream.Read($buffer, $carry, $chunk)
+        if ($read -le 0) { return -1 }
+        $length = $carry + $read
+        $i = $script:Latin1.GetString($buffer, 0, $length).IndexOf($script:FuseSentinel, [StringComparison]::Ordinal)
+        if ($i -ge 0) { return $position - $carry + $i + $needle.Length }
+        $carry = [Math]::Min($needle.Length - 1, $length)
+        [Array]::Copy($buffer, $length - $carry, $buffer, 0, $carry)
+        $position += $read
+    }
+}
+
+# Turns off the ASAR integrity fuse in place by changing one byte.
 function Disable-AsarIntegrityFuse([string]$File) {
-    $bytes = [IO.File]::ReadAllBytes($File)
-    $index = $script:Latin1.GetString($bytes).IndexOf($script:FuseSentinel)
-    if ($index -lt 0) { throw "No Electron fuse marker in $File." }
-    $base = $index + $script:FuseSentinel.Length
-    if ($bytes[$base] -ne 1 -or $bytes[$base + 1] -le $script:AsarIntegrityFuseIndex) { throw 'Unsupported Electron fuse layout.' }
-    $at = $base + 2 + $script:AsarIntegrityFuseIndex
-    if ($bytes[$at] -eq 0x30) { return }
-    if ($bytes[$at] -ne 0x31) { throw 'Unexpected ASAR integrity fuse value.' }
-    $bytes[$at] = 0x30
-    [IO.File]::WriteAllBytes($File, $bytes)
+    $stream = [IO.File]::Open($File, 'Open', 'ReadWrite', 'None')
+    try {
+        $base = Find-FuseOffset $stream
+        if ($base -lt 0) { throw "No Electron fuse marker in $File." }
+        $stream.Position = $base
+        $header = New-Object byte[] (2 + $script:AsarIntegrityFuseIndex + 1)
+        [void]$stream.Read($header, 0, $header.Length)
+        if ($header[0] -ne 1 -or $header[1] -le $script:AsarIntegrityFuseIndex) { throw 'Unsupported Electron fuse layout.' }
+        $value = $header[2 + $script:AsarIntegrityFuseIndex]
+        if ($value -eq 0x30) { return }
+        if ($value -ne 0x31) { throw 'Unexpected ASAR integrity fuse value.' }
+        $stream.Position = $base + 2 + $script:AsarIntegrityFuseIndex
+        $stream.WriteByte(0x30)
+    } finally { $stream.Dispose() }
 }
 
 function Find-FuseFile([string]$AppPath) {
     foreach ($name in @('chrome.dll', 'ChatGPT.exe')) {
         $candidate = Join-Path $AppPath $name
-        if ((Test-Path $candidate) -and ($script:Latin1.GetString([IO.File]::ReadAllBytes($candidate)).IndexOf($script:FuseSentinel) -ge 0)) { return $name }
+        if (-not (Test-Path $candidate)) { continue }
+        $stream = [IO.File]::OpenRead($candidate)
+        try { if ((Find-FuseOffset $stream) -ge 0) { return $name } } finally { $stream.Dispose() }
     }
     throw 'No Electron fuse marker found in chrome.dll or ChatGPT.exe.'
 }

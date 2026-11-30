@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.1.1
+
+- Building the fixed copy takes about 3 seconds instead of about 25, so a first start after a ChatGPT update is quick.
+
 ## v2.1.0
 
 - Works with the Microsoft Store app, the MSIX from OpenAI's site and a normal folder install.

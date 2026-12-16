@@ -20,6 +20,17 @@ Assert ($null -eq (Add-ProxyAgentToScript 'new aW.Ay(e,{headers:h,handshakeTimeo
 $far = '"x-codex-protocol-version"' + (' ' * 5000) + 'new aW.Ay(e,{headers:h,handshakeTimeout:c})'
 Assert ($null -eq (Add-ProxyAgentToScript $far)) 'ignores calls far from the protocol header'
 
+# ChatGPT 26.1212 passes the same options through a helper instead of calling new directly.
+$helper = $call.Replace('new aW.Ay(', 'hx.Y(')
+$wrapped = Add-ProxyAgentToScript $helper
+Assert ($null -ne $wrapped -and $wrapped.Sites -eq 1 -and $wrapped.Text.Contains('hx.Y(e,{agent:globalThis.__cgptRemoteProxyAgent?.(e),headers:h,handshakeTimeout:c,perMessageDeflate:!1}')) 'preserves helper and WebSocket options'
+if ($wrapped) { Assert ($null -eq (Add-ProxyAgentToScript $wrapped.Text)) 'does not insert the agent twice' }
+$renamed = $helper.Replace('hx.Y(e,{headers:h,handshakeTimeout:c', 'openSocket(url, { handshakeTimeout: ms, headers: hdr')
+$changed = Add-ProxyAgentToScript $renamed
+Assert ($null -ne $changed -and $changed.Text.Contains('openSocket(url, { agent:globalThis.__cgptRemoteProxyAgent?.(url),handshakeTimeout: ms, headers: hdr')) 'handles renamed helpers and reordered options'
+Assert ($null -eq (Add-ProxyAgentToScript $helper.Replace('perMessageDeflate:!1','agent:custom'))) 'preserves an existing agent'
+Assert ($null -eq (Add-ProxyAgentToScript $helper.Replace('x-codex-protocol-version','other-header'))) 'ignores unrelated helpers'
+
 # 2. ASAR round trip
 function New-TestAsar([string]$Path, [hashtable]$Files) {
     $offset = 0; $entries = @(); $blobs = @()
@@ -78,7 +89,7 @@ $node = Get-Command node.exe -ErrorAction SilentlyContinue
 if ($node) {
     $agentFile = (Resolve-Path (Join-Path $PSScriptRoot '..\src\proxy-agent.js')).Path.Replace('\', '\\')
     $js = "require('$agentFile');const f=globalThis.__cgptRemoteProxyAgent;process.env.HTTPS_PROXY='http://p:8080';process.env.NO_PROXY='.corp.local,10.';" +
-        "console.log([!!f('wss://chatgpt.com/x'),!!f('wss://a.corp.local/x'),!!f('ws://chatgpt.com/x')].join(','));delete process.env.HTTPS_PROXY;console.log(!!f('wss://chatgpt.com/x'))"
+        "console.log([!!f('wss://chatgpt.com/x'),!!f('wss://a.corp.local/x'),!!f('ws://chatgpt.com/x')].join(','));delete process.env.HTTPS_PROXY;delete process.env.ALL_PROXY;console.log(!!f('wss://chatgpt.com/x'))"
     $out = & $node.Source -e $js
     Assert ($out[0] -eq 'true,false,false') 'agent: proxy for wss, NO_PROXY honored, plain ws skipped'
     Assert ($out[1] -eq 'false') 'agent: no proxy variable means direct'

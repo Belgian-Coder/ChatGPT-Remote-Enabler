@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.1.3
+
+- Restore proxy support for ChatGPT 26.1212.4238.0. The launcher now recognizes both the WebSocket constructor and the helper function that replaced it.
+- Match the connection arguments even when ChatGPT renames the helper or swaps the first two options.
+
 ## v2.1.2
 
 - The fixed copy is rebuilt within seconds after Windows installs a ChatGPT update, instead of within the hour.
